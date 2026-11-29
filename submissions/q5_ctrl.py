@@ -52,7 +52,8 @@ DEFAULT = dict(
     vx_all=5.0,        # bound |vx| <= vx_all on every planned node (the exact SOS constraints let the plan fly fast)
     sos_margin=0.0,
     tube_sos=1.0,      # kappa: hazard margin kappa * (rho_x(t)|n_x| + rho_y(t)|n_y|) from an SOS (quadratic Lyapunov) tube
-    tube_dy=0.3,       # bound of the unmodelled vertical acceleration (m/s^2) for the vertical tube    # extra clearance (m) added to every hazard halfspace (robust margin, see tube)
+    tube_dy=0.3,
+    tube_tmax=None,    # the tracking error restarts from zero at each replan: grow the tube only up to tube_tmax seconds       # bound of the unmodelled vertical acceleration (m/s^2) for the vertical tube    # extra clearance (m) added to every hazard halfspace (robust margin, see tube)
     sos_chord=False,   # keep also the node-(k+1) chord constraint (extra margin, used in the canyon)
     sos=True,          # hazard halfspaces certified on the whole interval by a sum-of-squares (Lukacs) certificate
     settle=True,       # engines off once the lander has rested low and still for 1 s (a leg contact flag missing)
@@ -69,9 +70,9 @@ PER_SID = {
     "S04": dict(LOOSE, theta_plan=45.0, theta_trk=50.0, vx_all=6.0),
     "S06": dict(LOOSE, env_e1=1.5),
     "S10": dict(theta_plan=45.0, theta_trk=50.0, sos_chord=True, rx=1.1),
-    "S05": dict(theta_plan=30.0, theta_trk=35.0, y_gate=3.0, v_gate=1.8, term_brake=(2.5, 1.0, 0.0), env_e1=1.0,
+    "S05": dict(theta_plan=30.0, theta_trk=35.0, y_gate=2.0, v_gate=2.2, term_brake=(2.5, 1.0, 0.0), env_e1=1.0,
                 sos_chord=True, vx_all=3.0),
-    "S07": dict(theta_plan=30.0),
+    "S07": dict(theta_plan=30.0, term_kx=1.5, term_vx=0.6),
     "S08": dict(theta_plan=30.0, theta_trk=35.0),
 }
 
@@ -205,7 +206,8 @@ class Q5Controller:
         tk = np.arange(N + 1) * tgo / N
         if self.stube is not None:
             (rx_, ax_), (ry_, ay_) = self.stube
-            tx, ty = rx_ * np.sqrt(1 - np.exp(-ax_ * tk)), ry_ * np.sqrt(1 - np.exp(-ay_ * tk))
+            te = tk if self.c["tube_tmax"] is None else np.minimum(tk, self.c["tube_tmax"])
+            tx, ty = rx_ * np.sqrt(1 - np.exp(-ax_ * te)), ry_ * np.sqrt(1 - np.exp(-ay_ * te))
         out = []
         for Q in self.polys:
             Hm, bm = np.zeros((N + 1, 2)), np.full(N + 1, -1e3)
