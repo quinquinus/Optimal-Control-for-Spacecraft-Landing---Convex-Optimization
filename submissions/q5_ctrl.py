@@ -10,8 +10,10 @@ Flight logic
             Tracking: planned thrust + PD + wind feed-forward; the body is pointed at the thrust needed `lead` s later
             (compensates the rotation lag) and the throttle is the projection of the command on the body axis.
   TERMINAL  below the gate (or when the plan has expired): constant-deceleration braking profile to touchdown
-            v_ref = -sqrt(v_td^2 + 2 a_b y), lateral position hold, wind feed-forward.
-  TOUCHDOWN both legs on the ground: engine off.
+            v_ref = -sqrt(v_td^2 + 2 a_b y), lateral position hold, wind feed-forward; the vertical feed-forward is
+            the deceleration actually required to reach v_td at the ground, (vy^2 - v_td^2) / 2y (zero when the
+            lander is slower than v_td), so the engine stays at its minimum while gravity does the work.
+  TOUCHDOWN both legs on the ground (or resting low and still for 1 s): engines off.
 """
 import numpy as np
 from scipy.spatial import ConvexHull
@@ -39,6 +41,9 @@ DEFAULT = dict(
     term_vcomp=False,
     x_target=0.0,      # landing point on the pad (pad frame)
     level_on_contact=False,
+    settle=True,       # engines off once the lander has rested low and still for 1 s (a leg contact flag missing)
+    term_ff="req",     # braking feed-forward in the terminal phase: "const" (a_b whenever faster than v_td) or "req"
+                       # (deceleration actually required to reach v_td at height y_c: (vy^2 - v_td^2) / 2 (y - y_c))
     brake_guard=None,  # (option, off) below this height, switch to the braking law as soon as the descent rate leaves its profile
 )
 
@@ -50,7 +55,7 @@ PER_SID = {
     "S04": dict(LOOSE, theta_plan=45.0, theta_trk=50.0),
     "S06": dict(LOOSE, env_e1=1.5),
     "S10": dict(theta_plan=45.0, theta_trk=50.0),
-    "S05": dict(theta_plan=30.0, theta_trk=35.0, y_gate=3.0, v_gate=1.8, term_brake=(0.8, 1.0, 0.0), env_e1=1.0),
+    "S05": dict(theta_plan=30.0, theta_trk=35.0, y_gate=3.0, v_gate=1.8, term_brake=(2.5, 1.0, 0.0), env_e1=1.0),
     "S07": dict(theta_plan=30.0),
     "S08": dict(theta_plan=30.0, theta_trk=35.0),
 }
@@ -110,6 +115,7 @@ class Q5Controller:
         self.a_prev = np.zeros(2)
         self.ref, self.xi = None, 0.0
         self.one_leg = False
+        self.k_rest = 0
         self.log = dict(n_solves=0, n_search=0, n_ext=0)
 
     def a_min(self, m):
@@ -296,7 +302,10 @@ class Q5Controller:
             self.hover_possible = self.a_min(self.p.m_dry) < -self.g
             self.phase = "POWERED"
         self.one_leg = (obs[6] > 0.5) or (obs[7] > 0.5)
-        if obs[6] > 0.5 and obs[7] > 0.5:
+        low = self.c["settle"] and self.phase in ("TERMINAL", "TOUCHDOWN") and s[1] < 0.06 and abs(s[3]) < 0.1
+        self.k_rest = self.k_rest + 1 if low else 0
+        settled = self.k_rest >= 50                              # resting for 1 s with a leg flag missing
+        if (obs[6] > 0.5 and obs[7] > 0.5) or settled:          # on the ground (both legs, or resting low and still)
             self.phase = "TOUCHDOWN"
             out = np.array([-1.0, 0.0])
         else:
@@ -409,7 +418,11 @@ class Q5Controller:
         vy_ref = np.sqrt(vtd ** 2 + 2 * ab * max(s[1] - yc, 0.0))      # constant-deceleration braking profile
         v_ref = np.array([np.clip(-self.c["term_kx"] * (s[0] - self.c["x_target"]), -self.c["term_vx"], self.c["term_vx"]),
                           -vy_ref])
-        ffy = ab if s[3] < -vtd else 0.0
+        if self.c["term_ff"] == "req":
+            ffy = max(0.0, (s[3] ** 2 - vtd ** 2) / (2.0 * max(s[1] - yc, 0.05))) if s[3] < -vtd else 0.0
+            ffy = min(ffy, 2.0 * ab)
+        else:
+            ffy = ab if s[3] < -vtd else 0.0
         a_cmd = np.array([0.0, -self.g + ffy]) + np.array(self.c["term_gain"]) * (v_ref - s[2:4])
         if self.c["wind_ff"]:
             a_cmd[0] -= self._wind_now(s[1])
