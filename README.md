@@ -26,7 +26,7 @@ pip install -r requirements.txt
 | `lander/evaluate.py` | runs a policy on B2 or on the challenge scenarios | 4, 5 |
 | `lander/wind.py` | the known wind model and the online gust estimator `GustEstimator` (complete) | 5 |
 | `lander/geometry.py`, `lander/plot.py` | helpers for hazards and plots | 5 |
-| `submissions/` | the baselines and the submission template | 4, 5 |
+| `submissions/` | the baselines (Question 4) and our submission (Question 5) | 4, 5 |
 | `models/ppo_fuel_lander.zip` | the PPO agent (trained with `scripts/train_rl_baseline.py`) | 4 |
 | `submissions/submission.py`, `q5_ctrl.py`, `q5_socp.py` | our Question 5 controller (planner SOCP + tracking) | 5 |
 | `submissions/q5_eval.py` | evaluation / ablation of the Question 5 controller on training seeds | 5 |
@@ -46,11 +46,11 @@ other: the controllers of Question 4 use your convex problem of Question 3.
 python -m lander.evaluate --policy lander.controllers:make_cascade --benchmark b2 --n 100
 
 # Question 5: train seeds (as many as you like) and the public seeds of the leaderboard
-python -m lander.evaluate --policy submissions/submission_template.py --split train --n 20
-python -m lander.evaluate --policy submissions/submission_template.py --split public
+python -m lander.evaluate --policy submissions/submission.py --split train --n 20
+python -m lander.evaluate --policy submissions/submission.py --split public
 
 # Watch your controller fly: one animated GIF per scenario in the folder gifs/
-python -m lander.evaluate --policy submissions/submission_template.py --scenarios S05 --gif
+python -m lander.evaluate --policy submissions/submission.py --scenarios S05 --gif
 python -m lander.evaluate --policy lander.controllers:make_cascade --benchmark b2 --scenarios storm --seed 7 --gif
 ```
 
