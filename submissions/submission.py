@@ -2,6 +2,7 @@
 
 Files to zip together: submission.py, q5_socp.py, q5_ctrl.py (they only import lander.params, lander.wind,
 lander.geometry and lander.model from the `lander` package, which are complete on the server).
+Build the zip with:  python submissions/make_zip.py   (writes q5_submission.zip at the repository root)
 Local test:
     python -m lander.evaluate --policy submissions/submission.py --split train --n 20
     python -m lander.evaluate --policy submissions/submission.py --split public
