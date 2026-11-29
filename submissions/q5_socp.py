@@ -9,8 +9,12 @@ Lossless-convexified, minimum-fuel planar landing problem towards an approach ga
   tilt       u_y >= cos(theta_max) sigma                                                   (SOC, exact)
   gate       y_N = y_gate, v_N = (0, -v_gate), |x_N| <= x_tol
 Q5 extensions (all convex):
-  hazards    n_jk^T r_k >= b_jk - nu_jk  and  n_jk^T r_{k+1} >= b_jk - nu'_jk  (halfspaces from the separating
-             hyperplane of each inflated obstacle; l1 slack, exact penalty)
+  hazards    sos=True (default of the controller): the halfspace n_{k+1}^T r(t) >= b_{k+1} holds on the WHOLE interval
+             [t_k, t_k+1], certified by a sum-of-squares (Lukacs) certificate: r(t) is quadratic in tau, and
+             p(tau) = c0 + c1 tau + c2 tau^2 >= 0 on [0, 1]  <=>  p = sigma0 + tau (1 - tau) lam, sigma0 SOS, lam >= 0
+             <=>  ||(c1 - lam, c0 - c2 - lam)|| <= c0 + c2 + lam, lam >= 0   (a 3-dim second-order cone: still an SOCP).
+             sos=False: n_jk^T r_k >= b_jk - nu_jk and n_jk^T r_{k+1} >= b_jk - nu'_jk at the nodes only (sos_chord adds
+             this chord constraint on top of the SOS certificate). l1 slack, exact penalty.
   slew       |u_{x,k+1} - u_{x,k}| <= du                       (rotation rate of the body, linear)
   vx final   |v_{x,k}| <= vxmax_k                              (lateral speed bound on the last nodes, linear)
   envelope   -v_{y,k} <= e0 + e1 (y_k - y_gate)                 (descent-rate envelope, linear)
@@ -44,7 +48,7 @@ class Sol:
 class GateSOCP:
     def __init__(self, p=PARAMS, N=20, g=-10.0, theta_max_deg=25.0, gamma_deg=5.0, thrust_frac=0.9,
                  lo_margin=1.0, y_gate=0.35, v_gate=1.2, x_tol=0.15, shear=0.0, n_obs=0, w_slack=1e3,
-                 map_limits=None, slew=True, vx_final=True, envelope=True, x_target=0.0):
+                 map_limits=None, slew=True, vx_final=True, envelope=True, x_target=0.0, sos=False, sos_chord=False):
         self.p, self.N, self.g = p, N, g
         self.thrust_frac, self.lo_margin = thrust_frac, lo_margin
         self.r = r = cp.Variable((N + 1, 2), name="r")
@@ -95,12 +99,35 @@ class GateSOCP:
 
         self.H = [cp.Parameter((N + 1, 2), name=f"H{j}") for j in range(n_obs)]
         self.b = [cp.Parameter(N + 1, name=f"b{j}") for j in range(n_obs)]
+        self.sos = sos
+        self.Hv, self.Ha, self.hd = [], [], []
         slack = []
-        for H, b in zip(self.H, self.b):
-            nu1, nu2 = cp.Variable(N, nonneg=True), cp.Variable(N - 1, nonneg=True)
-            cons += [cp.sum(cp.multiply(H[1:], r[1:]), axis=1) >= b[1:] - nu1,       # node k
-                     cp.sum(cp.multiply(H[1:N], r[2:]), axis=1) >= b[1:N] - nu2]      # node k+1 (whole chord)
-            slack += [cp.sum(nu1), cp.sum(nu2)]
+        for j, (H, b) in enumerate(zip(self.H, self.b)):
+            if not sos:
+                nu1, nu2 = cp.Variable(N, nonneg=True), cp.Variable(N - 1, nonneg=True)
+                cons += [cp.sum(cp.multiply(H[1:], r[1:]), axis=1) >= b[1:] - nu1,       # node k
+                         cp.sum(cp.multiply(H[1:N], r[2:]), axis=1) >= b[1:N] - nu2]      # node k+1 (whole chord)
+                slack += [cp.sum(nu1), cp.sum(nu2)]
+                continue
+            # Sum-of-squares certificate of the halfspace on the WHOLE interval k (continuous time):
+            # on [t_k, t_k+1], r(tau) = r_k + tau dt v_k + tau^2 (dt^2/2 acc_k + drift_r_k), tau in [0, 1], so
+            # p(tau) = n.r(tau) - b + nu = c0 + c1 tau + c2 tau^2 >= 0 on [0, 1]
+            #   <=> p = sigma0 + tau (1 - tau) lam,  sigma0 SOS of degree 2 (Gram matrix Q >= 0), lam >= 0  (Lukacs)
+            # Q = [[c0, (c1 - lam)/2], [(c1 - lam)/2, c2 + lam]] >= 0  <=>  ||(c1 - lam, c0 - c2 - lam)|| <= c0 + c2 + lam
+            Hv = cp.Parameter((N, 2), name=f"Hv{j}")        # dt * n_{k+1}
+            Ha = cp.Parameter((N, 2), name=f"Ha{j}")        # dt^2/2 * n_{k+1}
+            hd = cp.Parameter(N, name=f"hd{j}")             # n_{k+1,x} * drift_r_k
+            self.Hv.append(Hv); self.Ha.append(Ha); self.hd.append(hd)
+            nu, lam = cp.Variable(N, nonneg=True), cp.Variable(N, nonneg=True)
+            c0 = cp.sum(cp.multiply(H[1:], r[:-1]), axis=1) - b[1:] + nu
+            c1 = cp.sum(cp.multiply(Hv, v[:-1]), axis=1)
+            c2 = cp.sum(cp.multiply(Ha, acc), axis=1) + hd
+            cons += [cp.SOC(c0 + c2 + lam, cp.vstack([c1 - lam, c0 - c2 - lam]), axis=0)]
+            slack += [cp.sum(nu)]
+            if sos_chord:                    # extra (conservative) margin: node k+1 also in the halfspace of node k
+                nu2 = cp.Variable(N - 1, nonneg=True)
+                cons += [cp.sum(cp.multiply(H[1:N], r[2:]), axis=1) >= b[1:N] - nu2]
+                slack += [cp.sum(nu2)]
         self.slack = cp.sum(cp.hstack(slack)) if slack else cp.Constant(0.0)
         obj = obj + w_slack * self.slack
 
@@ -155,8 +182,13 @@ class GateSOCP:
         self.x0.value = x0
         w = np.zeros(N) if wind is None else np.asarray(wind, float)
         self.dvx.value, self.dpx.value = dt * w, 0.5 * dt * dt * w
-        for (H, b), (Hv, bv) in zip(zip(self.H, self.b), halfspaces or []):
-            H.value, b.value = Hv, bv
+        for j, (Hm, bm) in enumerate(halfspaces or []):
+            self.H[j].value, self.b[j].value = Hm, bm
+            if self.sos:
+                n = Hm[1:]
+                self.Hv[j].value = dt * n
+                self.Ha[j].value = 0.5 * dt * dt * n
+                self.hd[j].value = n[:, 0] * self.dpx.value
         if self.map_nom is not None:        # never make the current state infeasible w.r.t. the side limits
             xlo, xhi, ymax = self.map_nom
             self.xlo.value = min(xlo, x0[0] + min(x0[2], 0.0) * 0.3 - 0.05)

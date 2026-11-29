@@ -1,4 +1,12 @@
-"""Q5 controller: wind-aware LCvx guidance + SCP hazard avoidance + attitude-lead tracking (self-contained).
+"""Q5 controller: wind-aware LCvx guidance + SCP hazard avoidance with sum-of-squares certificates (self-contained).
+
+Sum-of-squares (SOS) components
+  * continuous-time hazard avoidance: every hazard halfspace is certified on the whole interval between two nodes by
+    a degree-2 SOS (Lukacs) certificate, which is a second-order cone (q5_socp.py), so the planner stays an SOCP;
+  * robust margin: a quadratic Lyapunov function (degree-2 SOS certificate, solved once as an LMI in sos_tube)
+    bounds the lateral / vertical tracking error under bounded unpredicted gusts; the halfspaces are moved by the
+    tube radius at each node, rho(t) = rho_inf sqrt(1 - exp(-alpha t)) (the error is zero at each replan);
+  * the exact constraints let the plan fly fast, so the lateral speed is bounded (vx_all).
 
 Imports from the `lander` package only the modules that are complete on the server
 (params, wind, geometry, model); the guidance SOCP lives in q5_socp.py next to this file.
@@ -41,6 +49,12 @@ DEFAULT = dict(
     term_vcomp=False,
     x_target=0.0,      # landing point on the pad (pad frame)
     level_on_contact=False,
+    vx_all=5.0,        # bound |vx| <= vx_all on every planned node (the exact SOS constraints let the plan fly fast)
+    sos_margin=0.0,
+    tube_sos=1.0,      # kappa: hazard margin kappa * (rho_x(t)|n_x| + rho_y(t)|n_y|) from an SOS (quadratic Lyapunov) tube
+    tube_dy=0.3,       # bound of the unmodelled vertical acceleration (m/s^2) for the vertical tube    # extra clearance (m) added to every hazard halfspace (robust margin, see tube)
+    sos_chord=False,   # keep also the node-(k+1) chord constraint (extra margin, used in the canyon)
+    sos=True,          # hazard halfspaces certified on the whole interval by a sum-of-squares (Lukacs) certificate
     settle=True,       # engines off once the lander has rested low and still for 1 s (a leg contact flag missing)
     term_ff="req",     # braking feed-forward in the terminal phase: "const" (a_b whenever faster than v_td) or "req"
                        # (deceleration actually required to reach v_td at height y_c: (vy^2 - v_td^2) / 2 (y - y_c))
@@ -52,10 +66,11 @@ LOOSE = dict(vx_final=1.0, t_vx=0.6, theta_plan=40.0, theta_trk=45.0)   # short,
 PER_SID = {
     "S01": LOOSE, "S02": LOOSE, "S03": LOOSE,
     "S09": dict(theta_plan=40.0, theta_trk=45.0),
-    "S04": dict(LOOSE, theta_plan=45.0, theta_trk=50.0),
+    "S04": dict(LOOSE, theta_plan=45.0, theta_trk=50.0, vx_all=6.0),
     "S06": dict(LOOSE, env_e1=1.5),
-    "S10": dict(theta_plan=45.0, theta_trk=50.0),
-    "S05": dict(theta_plan=30.0, theta_trk=35.0, y_gate=3.0, v_gate=1.8, term_brake=(2.5, 1.0, 0.0), env_e1=1.0),
+    "S10": dict(theta_plan=45.0, theta_trk=50.0, sos_chord=True, rx=1.1),
+    "S05": dict(theta_plan=30.0, theta_trk=35.0, y_gate=3.0, v_gate=1.8, term_brake=(2.5, 1.0, 0.0), env_e1=1.0,
+                sos_chord=True, vx_all=3.0),
     "S07": dict(theta_plan=30.0),
     "S08": dict(theta_plan=30.0, theta_trk=35.0),
 }
@@ -65,6 +80,33 @@ def inflate(poly, rx, ry_down, ry_up):
     """Configuration-space obstacle O + (-B), B = [-rx, rx] x [-ry_down, ry_up]: convex hull of shifted vertices."""
     pts = np.array([[x + dx, y + dy] for x, y in poly for dx in (-rx, rx) for dy in (-ry_up, ry_down)])
     return pts[ConvexHull(pts).vertices]
+
+
+def sos_tube(kp, kd, dbar, alphas=None):
+    """Smallest invariant ellipsoid of the tracking error e = (position, velocity) of one axis under the PD loop
+    e_ddot = -kp e - kd e_dot + d, |d| <= dbar. Quadratic Lyapunov function V = e'Pe (an SOS certificate of degree 2):
+    {V <= 1} is invariant if  V_dot + alpha (V - d^2/dbar^2) <= 0  for all (e, d)  (S-procedure), i.e. with Q = P^-1
+        A Q + Q A' + alpha Q + (dbar^2 / alpha) B B' <= 0   (LMI),   minimize Q_11 = max e_1^2 on the ellipsoid.
+    Starting from e(0) = 0, V(t) <= 1 - exp(-alpha t), so |e_1(t)| <= rho sqrt(1 - exp(-alpha t)).
+    Returns (rho, alpha)."""
+    import cvxpy as cp
+    A = np.array([[0.0, 1.0], [-kp, -kd]])
+    B = np.array([[0.0], [1.0]])
+    if dbar <= 0:
+        return 0.0, 1.0
+    lam = min(abs(np.linalg.eigvals(A).real))
+    best = (np.inf, 1.0)
+    for alpha in (alphas if alphas is not None else np.linspace(0.1, 1.95, 12) * lam):
+        Q = cp.Variable((2, 2), symmetric=True)
+        M = A @ Q + Q @ A.T + alpha * Q + (dbar ** 2 / alpha) * (B @ B.T)
+        prob = cp.Problem(cp.Minimize(Q[0, 0]), [Q >> 1e-6 * np.eye(2), (M + M.T) / 2 << 0])
+        try:
+            prob.solve(solver=cp.CLARABEL)
+        except Exception:
+            continue
+        if prob.status == "optimal" and Q.value[0, 0] < best[0] ** 2:
+            best = (float(np.sqrt(Q.value[0, 0])), float(alpha))
+    return best
 
 
 class Q5Controller:
@@ -101,9 +143,14 @@ class Q5Controller:
                           v_gate=self.v_gate, x_tol=self.x_tol,
                           shear=(self.wspec["shear"] if c["wind_model"] else 0.0), n_obs=len(self.polys),
                           map_limits=lim, slew=c["slew"] is not None, vx_final=c["vx_final"] is not None,
-                          envelope=c["env_e1"] is not None, x_target=c["x_target"])
+                          envelope=c["env_e1"] is not None, x_target=c["x_target"], sos=c["sos"],
+                          sos_chord=c["sos_chord"])
         self.gust = GustEstimator(spec)
         self.tube = self._tube_std() if c["margin_mode"] == "tube" else None
+        self.stube = None
+        if c["tube_sos"]:
+            self.stube = (sos_tube(self.kp_trk[0], self.kd_trk[0], self.wspec["gust_std"]),
+                          sos_tube(self.kp_trk[1], self.kd_trk[1], c["tube_dy"]))
         self.reset()
 
     # ------------------------------------------------------------------ bookkeeping
@@ -155,6 +202,10 @@ class Q5Controller:
     def _halfspaces(self, ref, tgo):
         N = self.N
         sd = self.tube(np.maximum(np.arange(N + 1) * tgo / N, 0.5)) if self.tube is not None else None
+        tk = np.arange(N + 1) * tgo / N
+        if self.stube is not None:
+            (rx_, ax_), (ry_, ay_) = self.stube
+            tx, ty = rx_ * np.sqrt(1 - np.exp(-ax_ * tk)), ry_ * np.sqrt(1 - np.exp(-ay_ * tk))
         out = []
         for Q in self.polys:
             Hm, bm = np.zeros((N + 1, 2)), np.full(N + 1, -1e3)
@@ -164,7 +215,8 @@ class Q5Controller:
                 if d > 4.0:                                     # far away: inactive
                     bm[k] = n @ q - 1e3
                     continue
-                bm[k] = n @ q + (self.c["eps_z"] * sd[k] * abs(n[0]) if sd is not None else 0.0)
+                bm[k] = n @ q + (self.c["eps_z"] * sd[k] * abs(n[0]) if sd is not None else 0.0) + self.c["sos_margin"] \
+                    + (self.c["tube_sos"] * (tx[k] * abs(n[0]) + ty[k] * abs(n[1])) if self.stube is not None else 0.0)
             out.append((Hm, bm))
         return out
 
@@ -194,7 +246,8 @@ class Q5Controller:
             vf = c["vx_final"]
             if c["vx_funnel"]:
                 vf = np.maximum(vf, abs(s[2]) - c["vx_funnel"] * tk)       # reachable lateral-speed funnel
-            vm = np.where(tk >= tgo - c["t_vx"], vf, 100.0); vm[0] = 100.0
+            vcap = 100.0 if c["vx_all"] is None else np.maximum(c["vx_all"], abs(s[2]) - c["vx_funnel"] * tk)
+            vm = np.where(tk >= tgo - c["t_vx"], vf, vcap); vm[0] = 100.0
             self.G.vxmax.value = vm
         if self.G.has_env:
             self.G.e0.value = max(self.v_gate, -s[3] + 0.5 - c["env_e1"] * max(s[1] - self.y_gate, 0.0))
