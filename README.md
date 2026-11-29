@@ -28,6 +28,12 @@ pip install -r requirements.txt
 | `lander/geometry.py`, `lander/plot.py` | helpers for hazards and plots | 5 |
 | `submissions/` | the baselines and the submission template | 4, 5 |
 | `models/ppo_fuel_lander.zip` | the PPO agent (trained with `scripts/train_rl_baseline.py`) | 4 |
+| `submissions/submission.py`, `q5_ctrl.py`, `q5_socp.py` | our Question 5 controller (planner SOCP + tracking) | 5 |
+| `submissions/q5_eval.py` | evaluation / ablation of the Question 5 controller on training seeds | 5 |
+| `results.ipynb` | all our results (Questions 3 to 5); rebuilds `q5_submission.zip` | 3, 4, 5 |
+| `results/` | cached evaluations (`*.json`) and figures (`figures/*.png`) written by `results.ipynb` | 3, 4, 5 |
+| `q5_submission.zip` | the leaderboard submission, ready to upload | 5 |
+| `Presentation_projet.pdf` | plain-language summary of Questions 1 to 5 (in French), for the video | all |
 
 Every place where you must write code raises `NotImplementedError` with the number of the question (for example `"Question 3.1"` or `"Question 4"`). The questions build on each
 other: the controllers of Question 4 use your convex problem of Question 3.
