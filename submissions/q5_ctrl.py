@@ -1,5 +1,11 @@
 """Q5 controller: wind-aware LCvx guidance + SCP hazard avoidance with sum-of-squares certificates (self-contained).
 
+Hazard avoidance WITHOUT SCP (corridor=8, default): a corridor of convex safe regions built from the geometry only
+  (no linearization around the previous plan, no iteration). Seeds are spread along the L-shaped path from the current
+  state to the gate; the region of a seed is the intersection, over the inflated obstacles, of the polygon face that
+  keeps this seed and the next one outside the obstacle. Each interval is assigned to a region in the order of the
+  path and kept inside it by SOS certificates (corridor=None falls back to SCP halfspaces around the previous plan).
+
 Sum-of-squares (SOS) components
   * continuous-time hazard avoidance: every hazard halfspace is certified on the whole interval between two nodes by
     a degree-2 SOS (Lukacs) certificate, which is a second-order cone (q5_socp.py), so the planner stays an SOCP;
@@ -54,6 +60,10 @@ DEFAULT = dict(
     tube_sos=1.0,      # kappa: hazard margin kappa * (rho_x(t)|n_x| + rho_y(t)|n_y|) from an SOS (quadratic Lyapunov) tube
     tube_dy=0.3,
     tube_tmax=None,    # the tracking error restarts from zero at each replan: grow the tube only up to tube_tmax seconds       # bound of the unmodelled vertical acceleration (m/s^2) for the vertical tube    # extra clearance (m) added to every hazard halfspace (robust margin, see tube)
+    corridor=8,        # n_seeds: SOS corridor of convex safe regions instead of SCP (None = SCP linearization)
+    corridor_far=8.0,
+    corridor_vw=1.5,   # weight of the vertical leg when the seeds (and the nodes) are spread along the path
+    corridor_faces=True,  # region halfspaces = polygon faces with the largest margin (else closest-point tangents)  # obstacles farther than this from a seed are left out of its region
     sos_chord=False,   # keep also the node-(k+1) chord constraint (extra margin, used in the canyon)
     sos=True,          # hazard halfspaces certified on the whole interval by a sum-of-squares (Lukacs) certificate
     settle=True,       # engines off once the lander has rested low and still for 1 s (a leg contact flag missing)
@@ -65,11 +75,12 @@ DEFAULT = dict(
 # per-scenario settings, selected on training seeds only (spec["sid"] is public)
 LOOSE = dict(vx_final=1.0, t_vx=0.6, theta_plan=40.0, theta_trk=45.0)   # short, loose lateral bound at touchdown
 PER_SID = {
-    "S01": LOOSE, "S02": LOOSE, "S03": LOOSE,
+    "S01": LOOSE, "S02": dict(LOOSE, corridor_vw=1.0),
+    "S03": dict(LOOSE, theta_plan=30.0, theta_trk=35.0, tube_sos=1.5),
     "S09": dict(theta_plan=40.0, theta_trk=45.0),
     "S04": dict(LOOSE, theta_plan=45.0, theta_trk=50.0, vx_all=6.0),
     "S06": dict(LOOSE, env_e1=1.5),
-    "S10": dict(theta_plan=45.0, theta_trk=50.0, sos_chord=True, rx=1.1),
+    "S10": dict(theta_plan=45.0, theta_trk=50.0, sos_chord=True, rx=1.1, tube_sos=1.5),
     "S05": dict(theta_plan=30.0, theta_trk=35.0, y_gate=2.0, v_gate=2.2, term_brake=(2.5, 1.0, 0.0), env_e1=1.0,
                 sos_chord=True, vx_all=3.0),
     "S07": dict(theta_plan=30.0, term_kx=1.5, term_vx=0.6),
@@ -213,14 +224,50 @@ class Q5Controller:
             Hm, bm = np.zeros((N + 1, 2)), np.full(N + 1, -1e3)
             for k in range(1, N + 1):
                 q, d, n = closest_point_convex(Q, ref[k])
+                if self.c["corridor"] and self.c["corridor_faces"]:
+                    f = self._best_face(Q, (ref[k], self._next_seed[k]))   # face keeping this seed and the next
+                    if f is not None:
+                        q, n = f
                 Hm[k] = n
-                if d > 4.0:                                     # far away: inactive
+                if d > (self.c["corridor_far"] if self.c["corridor"] else 4.0):      # far away: inactive
                     bm[k] = n @ q - 1e3
                     continue
                 bm[k] = n @ q + (self.c["eps_z"] * sd[k] * abs(n[0]) if sd is not None else 0.0) + self.c["sos_margin"] \
                     + (self.c["tube_sos"] * (tx[k] * abs(n[0]) + ty[k] * abs(n[1])) if self.stube is not None else 0.0)
             out.append((Hm, bm))
         return out
+
+    @staticmethod
+    def _best_face(Q, pts):
+        """Edge of the convex polygon Q (CCW) whose outward halfspace contains all the points pts with the largest
+        minimum margin (None if no edge contains them all)."""
+        best = None
+        for i in range(len(Q)):
+            a, b = Q[i], Q[(i + 1) % len(Q)]
+            e = b - a
+            n = np.array([e[1], -e[0]]) / np.linalg.norm(e)
+            sd = min(n @ (p - a) for p in pts)
+            if best is None or sd > best[0]:
+                best = (sd, a, n)
+        return (best[1], best[2]) if best[0] > 0 else None
+
+    def _corridor_seeds(self, s):
+        """Seed point of the convex safe region of each node (corridor, no SCP): n seeds evenly spaced along the
+        L-shaped path from the current state to the gate (horizontal at the current height, then vertical);
+        node k belongs to the region of seed floor((k - 1) n / N). Each region is the intersection of the halfspaces
+        separating its seed from every inflated obstacle (computed in _halfspaces), so it is convex and obstacle-free;
+        consecutive regions overlap around the path, and the SOS certificate keeps each interval inside its region."""
+        N, n = self.N, int(self.c["corridor"])
+        xt = self.c["x_target"]
+        pts = np.array([s[:2], [xt, s[1]], [xt, self.y_gate]])
+        seg = np.linalg.norm(np.diff(pts, axis=0), axis=1) * np.array([1.0, self.c["corridor_vw"]])
+        L = np.r_[0, np.cumsum(seg)]                 # pseudo arc length (vertical leg weighted by corridor_vw)
+        sp = (np.arange(n) + 0.5) / n * L[-1]
+        seeds = np.c_[np.interp(sp, L, pts[:, 0]), np.interp(sp, L, pts[:, 1])]
+        idx = np.minimum(((np.arange(N + 1) - 1).clip(0) * n) // N, n - 1)
+        nxt = np.vstack([seeds[1:], [[xt, self.y_gate]]])
+        self._next_seed = nxt[idx]
+        return seeds[idx]
 
     def _ref_positions(self, s, tgo):
         N = self.N
@@ -238,7 +285,11 @@ class Q5Controller:
     def _solve(self, s, tgo, certify=True):
         self.log["n_solves"] += 1
         c, N, dt = self.c, self.N, tgo / self.N
-        hs = self._halfspaces(self._ref_positions(s, tgo), tgo) if self.polys else None
+        if self.polys:
+            pts = self._corridor_seeds(s) if c["corridor"] else self._ref_positions(s, tgo)
+            hs = self._halfspaces(pts, tgo)
+        else:
+            hs = None
         w = self._wind_nodes(tgo)
         allow_off = not self.hover_possible
         tk = np.arange(N + 1) * dt
@@ -268,7 +319,7 @@ class Q5Controller:
         self.log["n_search"] += 1
         grid = self.tgo_grid
         self.ref, best, ev = None, None, {}
-        for _ in range(max(1, self.c["scp_iters"]) if self.polys else 1):
+        for _ in range(max(1, self.c["scp_iters"]) if self.polys and not self.c["corridor"] else 1):
             ev, bp = {}, None
             for tg in grid:
                 pl = self._solve(s, tg)
