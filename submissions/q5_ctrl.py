@@ -28,7 +28,7 @@ from q5_socp import GateSOCP
 DEFAULT = dict(
     wind_model=True, gust_pred=True, wind_ff=True, hazards=True, terrain=True,
     rx=1.0, ry_down=1.15, ry_up=0.75,          # lander box for the configuration-space obstacles
-    margin_mode="none", eps_z=2.0,             # "tube": Gaussian chance-constraint tightening (Q5.2 option)
+    margin_mode="tube", eps_z=2.0,             # "tube": Gaussian chance-constraint tightening (Q5.2 option)
     N=20, replan_every=25, derate=0.9, lo_margin=1.1, tgo_margin=1.0, scp_iters=2,
     theta_plan=25.0, theta_trk=35.0, gamma=5.0,
     y_gate=0.35, v_gate=1.2, x_tol=0.15,
